@@ -431,7 +431,6 @@ private val LoginMuted = Muted
     val focus = remember { FocusRequester() }
     val returnFocus = remember { FocusRequester() }
     val doneFocus = remember { FocusRequester() }
-    val dialogDensity = LocalDensity.current
     fun closeEditor(save: Boolean) {
         if (save) change(draft)
         draft = ""; editing = false; restoreFocus = true
@@ -447,40 +446,47 @@ private val LoginMuted = Muted
         Text(label, color = LoginMuted, fontSize = 13.5.sp, modifier = Modifier.width(70.dp))
         Text(if (value.isBlank()) hint else if (secret) "•".repeat(value.length.coerceAtMost(16)) else value, color = if (value.isBlank()) LoginMuted else Ivory, fontSize = 14.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
     }
-    if (editing) Dialog(onDismissRequest = { closeEditor(false) }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        CompositionLocalProvider(LocalDensity provides dialogDensity) {
-            val keyboard = LocalSoftwareKeyboardController.current
-            Column(
-                Modifier.width(450.dp).tvDialogEnter().glassSurface(GlassShape.dialog, highlighted = true, base = Glass.surfaceDialog, elevation = 20.dp).padding(24.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-            ) {
-                Text(label, color = Ivory, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
-                BasicTextField(
-                    draft,
-                    { draft = it.take(256) },
-                    Modifier
-                        .fillMaxWidth()
-                        .focusRequester(focus)
-                        .onPreviewKeyEvent {
-                            if (it.nativeKeyEvent.action == android.view.KeyEvent.ACTION_DOWN && it.nativeKeyEvent.keyCode == android.view.KeyEvent.KEYCODE_DPAD_DOWN) {
-                                keyboard?.hide(); doneFocus.requestFocus(); true
-                            } else false
-                        }
-                        .glassSurface(TvShape.control, base = Color(0xCC10131A), elevation = 0.dp)
-                        .padding(14.dp),
-                    textStyle = TextStyle(color = Ivory, fontSize = 18.sp),
-                    singleLine = true,
-                    cursorBrush = SolidColor(Brand),
-                    visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
-                    keyboardOptions = KeyboardOptions(keyboardType = if (secret) KeyboardType.Password else if (label == "NAS 地址") KeyboardType.Uri else KeyboardType.Text, imeAction = ImeAction.Done),
-                    keyboardActions = KeyboardActions(onDone = { keyboard?.hide(); closeEditor(true) }),
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    LoginButton(Modifier.weight(1f).height(42.dp), shape = GlassShape.pill, onClick = { keyboard?.hide(); closeEditor(false) }) { Text("取消") }
-                    LoginButton(Modifier.weight(1f).height(42.dp).focusRequester(doneFocus), primary = true, shape = GlassShape.pill, onClick = { keyboard?.hide(); closeEditor(true) }) { Text("完成", fontWeight = FontWeight.SemiBold) }
+    if (!editing) return
+
+    val pageDensity = LocalDensity.current
+    // The IME resizes the page, and changing Dialog's density recreates its window.
+    val editorDensity = remember { pageDensity }
+    CompositionLocalProvider(LocalDensity provides editorDensity) {
+        Dialog(onDismissRequest = { closeEditor(false) }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+            CompositionLocalProvider(LocalDensity provides editorDensity) {
+                val keyboard = LocalSoftwareKeyboardController.current
+                Column(
+                    Modifier.width(450.dp).tvDialogEnter().glassSurface(GlassShape.dialog, highlighted = true, base = Glass.surfaceDialog, elevation = 20.dp).padding(24.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                ) {
+                    Text(label, color = Ivory, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
+                    BasicTextField(
+                        draft,
+                        { draft = it.take(256) },
+                        Modifier
+                            .fillMaxWidth()
+                            .focusRequester(focus)
+                            .onPreviewKeyEvent {
+                                if (it.nativeKeyEvent.action == android.view.KeyEvent.ACTION_DOWN && it.nativeKeyEvent.keyCode == android.view.KeyEvent.KEYCODE_DPAD_DOWN) {
+                                    keyboard?.hide(); doneFocus.requestFocus(); true
+                                } else false
+                            }
+                            .glassSurface(TvShape.control, base = Color(0xCC10131A), elevation = 0.dp)
+                            .padding(14.dp),
+                        textStyle = TextStyle(color = Ivory, fontSize = 18.sp),
+                        singleLine = true,
+                        cursorBrush = SolidColor(Brand),
+                        visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
+                        keyboardOptions = KeyboardOptions(keyboardType = if (secret) KeyboardType.Password else if (label == "NAS 地址") KeyboardType.Uri else KeyboardType.Text, imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = { keyboard?.hide(); closeEditor(true) }),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        LoginButton(Modifier.weight(1f).height(42.dp), shape = GlassShape.pill, onClick = { keyboard?.hide(); closeEditor(false) }) { Text("取消") }
+                        LoginButton(Modifier.weight(1f).height(42.dp).focusRequester(doneFocus), primary = true, shape = GlassShape.pill, onClick = { keyboard?.hide(); closeEditor(true) }) { Text("完成", fontWeight = FontWeight.SemiBold) }
+                    }
                 }
+                LaunchedEffect(Unit) { focus.requestFocus(); withFrameNanos { }; keyboard?.show() }
             }
-            LaunchedEffect(Unit) { focus.requestFocus(); withFrameNanos { }; keyboard?.show() }
         }
     }
 }
