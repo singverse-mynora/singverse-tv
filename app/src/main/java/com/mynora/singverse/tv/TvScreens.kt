@@ -71,6 +71,8 @@ internal fun time(ms: Long): String = "${ms.coerceAtLeast(0) / 60000}:${(ms.coer
     subtitle: String = "",
     dismiss: () -> Unit,
     wide: Boolean = false,
+    dismissible: Boolean = true,
+    initialFocusKey: String? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val memory = LocalTvFocusMemory.current
@@ -97,7 +99,14 @@ internal fun time(ms: Long): String = "${ms.coerceAtLeast(0) / 60000}:${(ms.coer
     // Dialog owns a separate Android window, whose platform density otherwise replaces
     // the logical TV canvas density. Keep text and controls at the same scale as the player.
     val canvasDensity = LocalDensity.current
-    Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    Dialog(
+        onDismissRequest = dismiss,
+        properties = DialogProperties(
+            dismissOnBackPress = dismissible,
+            dismissOnClickOutside = dismissible,
+            usePlatformDefaultWidth = false,
+        ),
+    ) {
         CompositionLocalProvider(LocalTvFocusPage provides dialog, LocalDensity provides canvasDensity) {
             val entry = remember { FocusRequester() }
             LaunchedEffect(dialog, memory.dialogs.lastOrNull(), memory.restoreVersion) {
@@ -105,7 +114,8 @@ internal fun time(ms: Long): String = "${ms.coerceAtLeast(0) / 60000}:${(ms.coer
                 if (memory.dialogs.lastOrNull() != dialog) return@LaunchedEffect
                 memory.restoring = false
                 if (!memory.restore(dialog)) {
-                    val preferred = listOf("取消", "完成", "关闭提示", "返回").firstNotNullOfOrNull { memory.targets["$dialog:action:$it"] }
+                    val preferred = (listOfNotNull(initialFocusKey) + listOf("取消", "完成", "关闭提示", "返回"))
+                        .firstNotNullOfOrNull { memory.targets["$dialog:action:$it"] }
                     if (preferred != null) preferred.requestFocus() else entry.requestFocus()
                 }
             }
@@ -541,7 +551,8 @@ internal fun time(ms: Long): String = "${ms.coerceAtLeast(0) / 60000}:${(ms.coer
             }
         }
     }
-    if (app.error.isNotEmpty() && !app.error.startsWith("与 NAS 同步失败")) Modal("操作提示", "操作没有完成，请根据提示继续。", dismiss = { app.error = "" }) {
+    val operationDialog = app.error.isNotEmpty() && !app.error.startsWith("与 NAS 同步失败")
+    if (operationDialog) Modal("操作提示", "操作没有完成，请根据提示继续。", dismiss = { app.error = "" }) {
         Text(app.error, color = Paper, fontSize = 15.sp, lineHeight = 22.sp)
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Action("关闭提示") { app.error = "" }
@@ -579,23 +590,10 @@ internal fun time(ms: Long): String = "${ms.coerceAtLeast(0) / 60000}:${(ms.coer
             Action("完成") { invitationOpen = false }
         }
     }
-    if (app.showUpdatePrompt && app.error.isEmpty() && app.pendingConfirm == null && app.selected == null && !invitationOpen) {
-        val release = app.updateRelease
-        if (release != null) Modal("发现 TV 新版本 ${release.versionName}", "安装包来自当前 NAS，下载后由 Android 确认安装。", dismiss = { app.dismissUpdate() }) {
-            Text(
-                if (release.notes.isBlank()) "可更新到 ${release.versionName}，约 ${release.size / 1048576} MB。" else release.notes,
-                color = Paper,
-                fontSize = 16.sp,
-                lineHeight = 24.sp,
-                maxLines = 6,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Action("取消") { app.dismissUpdate() }
-                Action("跳过此版本") { app.skipUpdate() }
-                Action("立即更新", selected = true) { app.downloadUpdate() }
-            }
-        }
+    if (app.updates.promptOpen && app.foreground && !deferUpdatePrompt(app.playerState) &&
+        !operationDialog && app.pendingConfirm == null && app.selected == null && !invitationOpen
+    ) {
+        app.updates.release?.let { TvUpdateDialog(app.updates, it) }
     }
     app.pendingConfirm?.let { action ->
         Modal("${action}？", "此操作会影响当前演唱。", { app.pendingConfirm = null }) {
@@ -1611,13 +1609,6 @@ private fun categoryDimensionLabel(dimension: String): String = when (dimension)
 
 @Composable private fun Settings(app: TvApp) {
     var group by remember { mutableStateOf("连接") }
-    val updateActionFocus = remember { FocusRequester() }
-    LaunchedEffect(app.updatePanelRequested) { if (app.updatePanelRequested > 0) group = "应用更新" }
-    LaunchedEffect(group, app.updateDownloading, app.updateFile) {
-        if (group == "应用更新" && (app.updateDownloading || app.updateFile != null)) {
-            withFrameNanos { }; withFrameNanos { }; updateActionFocus.requestFocus()
-        }
-    }
     Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(24.dp)) {
         val settingsGroups = remember { listOf("连接", "播放设置", "设备信息", "应用更新") }
         Column(
@@ -1668,20 +1659,7 @@ private fun categoryDimensionLabel(dimension: String): String = when (dimension)
                     }
                     "播放设置" -> PlaybackSettings(app)
                     "应用更新" -> {
-                        val updateFailed = app.updateStatus.contains("失败") || app.updateStatus.contains("不可用")
-                        val badgeLabel = when {
-                            app.updateChecking -> "正在检查"
-                            app.updateDownloading -> "正在下载"
-                            app.updateFile != null -> "已就绪 · 待安装"
-                            app.updateAvailable -> "发现新版本"
-                            updateFailed -> "暂未获取更新"
-                            else -> "已是最新版本"
-                        }
-                        val badgeColor = when {
-                            app.updateChecking || app.updateDownloading || app.updateAvailable -> Glass.champagneGold
-                            updateFailed -> Danger
-                            else -> Success
-                        }
+                        val updates = app.updates
                         Row(
                             Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -1706,94 +1684,34 @@ private fun categoryDimensionLabel(dimension: String): String = when (dimension)
                                     lineHeight = 18.sp,
                                 )
                             }
-                            StatusPill(badgeLabel, badgeColor, pulse = app.updateChecking || app.updateDownloading)
                         }
                         Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0x12FFFFFF)))
-                        if (app.updateStatus.isNotBlank()) {
-                            Row(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .clip(TvShape.control)
-                                    .background(if (updateFailed) Color(0x16E85668) else Color(0x0EFFFFFF))
-                                    .padding(horizontal = 14.dp, vertical = 11.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Box(
-                                    Modifier
-                                        .size(7.dp)
-                                        .background(if (updateFailed) Danger else Glass.champagneGold, CircleShape)
-                                )
-                                Text(
-                                    app.updateStatus,
-                                    color = Paper.copy(alpha = 0.92f),
-                                    fontSize = 13.sp,
-                                    lineHeight = 18.sp,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            UpdateMetaTile("安装来源", "当前已连接的 NAS", Modifier.weight(1f))
-                            UpdateMetaTile("检查策略", "连接自动检查 · 每 24h 复查", Modifier.weight(1f))
-                            UpdateMetaTile("安装方式", "校验后由系统确认安装", Modifier.weight(1f))
-                        }
-                        app.updateRelease?.let { release ->
-                            if (release.notes.isNotBlank()) {
-                                Column(
-                                    Modifier
-                                        .fillMaxWidth()
-                                        .clip(TvShape.control)
-                                        .background(Color(0x0AFFFFFF))
-                                        .padding(14.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Text("更新说明", color = Glass.champagneBright, fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium)
-                                    Text(release.notes, color = Paper.copy(alpha = 0.9f), fontSize = 13.5.sp, lineHeight = 20.sp, maxLines = 8, overflow = TextOverflow.Ellipsis)
-                                }
-                            }
-                            if (app.updateDownloading) {
-                                val percent = (100 * app.updateDownloaded / release.size.coerceAtLeast(1L)).coerceIn(0, 100)
-                                Column(
-                                    Modifier
-                                        .fillMaxWidth()
-                                        .clip(TvShape.control)
-                                        .background(Color(0x0CFFFFFF))
-                                        .padding(14.dp),
-                                    verticalArrangement = Arrangement.spacedBy(9.dp),
-                                ) {
-                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                        Text("正在下载更新包", color = Paper, fontSize = 13.5.sp, lineHeight = 18.sp, fontWeight = FontWeight.Medium)
-                                        Text("$percent% · ${app.updateDownloaded / 1048576} / ${release.size / 1048576} MB", color = Glass.champagneBright, fontSize = 13.sp, lineHeight = 18.sp, fontWeight = FontWeight.SemiBold)
-                                    }
-                                    Box(Modifier.fillMaxWidth().height(5.dp).background(Color(0x18FFFFFF), GlassShape.pill)) {
-                                        Box(Modifier.fillMaxWidth(percent / 100f).fillMaxHeight().background(Glass.champagneGold, GlassShape.pill))
-                                    }
-                                }
-                            }
-                        }
+                        Text(
+                            updates.status,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                            color = if (updates.stage == TvUpdateStage.FAILED) Danger else Paper,
+                            fontSize = 14.sp,
+                            lineHeight = 20.sp,
+                        )
                         Row(
                             Modifier.fillMaxWidth().padding(top = 2.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
                             Action(
-                                if (app.updateChecking) "正在检查…" else "检查更新",
-                                selected = app.updateFile == null && !app.updateAvailable,
+                                "检查更新",
+                                modifier = Modifier.heightIn(min = 48.dp),
+                                selected = updates.release == null,
                                 focusKey = "check-update",
-                                enabled = !app.updateDownloading,
+                                enabled = !updates.busy && updates.stage != TvUpdateStage.WAITING_PERMISSION,
                                 textSize = 13.5.sp,
                                 shape = GlassShape.pill,
-                            ) { app.checkUpdate() }
-                            if (app.updateDownloading) {
-                                Action("取消下载", Modifier.focusRequester(updateActionFocus), textSize = 13.5.sp, shape = GlassShape.pill) { app.cancelUpdateDownload() }
-                            } else if (app.updateAvailable && app.updateFile == null) {
-                                Action("下载并校验", selected = true, textSize = 13.5.sp, shape = GlassShape.pill) { app.downloadUpdate() }
-                                Action("跳过此版本", quiet = true, textSize = 13.5.sp, shape = GlassShape.pill) { app.skipUpdate() }
-                            }
-                            if (app.updateFile != null) {
-                                Action("确认安装", Modifier.focusRequester(updateActionFocus), selected = true, textSize = 13.5.sp, shape = GlassShape.pill) { app.installUpdate() }
+                            ) { updates.check() }
+                            if (updates.release != null) {
+                                Action(
+                                    "查看更新", Modifier.heightIn(min = 48.dp),
+                                    selected = true, textSize = 13.5.sp, shape = GlassShape.pill,
+                                ) { updates.showOffer() }
                             }
                         }
                     }

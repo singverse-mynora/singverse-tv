@@ -2,79 +2,157 @@ package com.mynora.singverse.tv
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
+import android.content.pm.Signature
 import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import androidx.core.content.FileProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
 import java.io.File
-import java.security.MessageDigest
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+import java.util.zip.ZipFile
+import kotlin.coroutines.resumeWithException
 
-internal class TvUpdater(private val context: Context, private val client: TvClient) {
-    fun release(value: JSONObject): TvRelease? {
-        if (!value.optBoolean("available")) return null
-        val abis = value.getJSONArray("abis")
-        return TvRelease(value.getLong("versionCode"), value.getString("versionName"), value.getString("packageName"),
-            value.getInt("minSdk"), (0 until abis.length()).map { abis.getString(it) }, value.getLong("size"),
-            value.getString("sha256"), value.getString("certificateSha256"), value.optString("notes"), value.getString("url"))
+internal class TvUpdater(private val context: Context) {
+    private val baseUrl = (BuildConfig.SHIPHUB_BASE_URL.trimEnd('/') + "/").toHttpUrl()
+    private val checkUrl = shipHubCheckUrl(baseUrl, Build.SUPPORTED_ABIS.toList(), BuildConfig.VERSION_NAME)
+
+    suspend fun check(): ShipHubUpdate? =
+        checkClient.newCall(Request.Builder().url(checkUrl).build()).readResponse { response, _ ->
+            if (!response.isSuccessful) throw IOException("ShipHub HTTP ${response.code}")
+            val source = response.body?.source() ?: throw IOException("ShipHub 返回空响应")
+            if (source.request(1_000_001L)) throw IOException("ShipHub 响应过大")
+            parseShipHubUpdate(source.readUtf8())
+        }
+
+    suspend fun download(update: ShipHubUpdate, downloadedBytes: MutableStateFlow<Long>): File {
+        val asset = update.asset
+        val url = baseUrl.resolve(asset.downloadUrl) ?: throw IOException("安装包下载地址无效")
+        if ((!url.isHttps && baseUrl.isHttps) || url.username.isNotEmpty() || url.password.isNotEmpty()) {
+            throw IOException("安装包下载地址不安全")
+        }
+        val request = Request.Builder().url(url).build()
+        return downloadClient.newCall(request).readResponse(onUndelivered = { it.delete() }) { response, active ->
+            if (response.code != 200) throw IOException("无法下载安装包（HTTP ${response.code}）")
+            val body = response.body ?: throw IOException("安装包响应为空")
+            val size = body.contentLength()
+            if (size >= 0 && size != asset.sizeBytes) throw IOException("安装包大小与发布信息不一致")
+            if (!active()) throw CancellationException()
+            val directory = File(context.cacheDir, "updates")
+            if (!directory.isDirectory && !directory.mkdirs()) throw IOException("无法创建更新缓存目录")
+            // The server-supplied file name never controls a local path.
+            val file = File.createTempFile("shiphub-", ".apk", directory)
+            saveVerifiedUpdate(body.byteStream(), file, asset, active) { downloadedBytes.value = it }
+            file
+        }
     }
-    @Suppress("DEPRECATION")
-    private val signatureFlags: Int get() = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
-    @Suppress("DEPRECATION")
-    private fun code(info: android.content.pm.PackageInfo): Long = if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else info.versionCode.toLong()
-    val installedVersion: Long get() = code(context.packageManager.getPackageInfo(context.packageName, 0))
+
+    suspend fun verifyForInstall(file: File, update: ShipHubUpdate) = withContext(Dispatchers.IO) {
+        try {
+            verifyUpdateFile(file, update.asset) { isActive }
+            validateApk(file, update)
+            ensureActive()
+        } catch (error: Exception) {
+            file.delete()
+            throw error
+        }
+    }
+
     fun canInstall(): Boolean = Build.VERSION.SDK_INT < 26 || context.packageManager.canRequestPackageInstalls()
-    fun compatible(release: TvRelease): Boolean = release.compatible(Build.VERSION.SDK_INT, Build.SUPPORTED_ABIS.toList())
 
-    suspend fun download(release: TvRelease, generation: Long, progress: (Long) -> Unit): File {
-        val address = client.base
-        val directory = File(context.cacheDir, "updates").apply { check(mkdirs() || isDirectory) }
-        val file = File.createTempFile("singverse-tv-${release.versionCode}-", ".apk", directory)
-        return TvUpdateDownload.download(address, release, file, { client.connectionGeneration == generation && client.base == address }, progress) { validate(it, release) }
+    fun openInstallPermission() {
+        val uri = Uri.fromParts("package", context.packageName, null)
+        context.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     }
+
+    fun openInstaller(file: File) {
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.updates", file)
+        context.startActivity(
+            Intent(Intent.ACTION_VIEW)
+                .setDataAndType(uri, "application/vnd.android.package-archive")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+    }
+
     @Suppress("DEPRECATION")
-    private fun validate(file: File, release: TvRelease) {
-        val archive = context.packageManager.getPackageArchiveInfo(file.absolutePath, signatureFlags) ?: error("安装包格式无效")
-        val installed = context.packageManager.getPackageInfo(context.packageName, signatureFlags)
-        require(archive.packageName == context.packageName && archive.packageName == release.packageName) { "安装包不是 SingVerse TV" }
-        require(code(archive) == release.versionCode && code(archive) > code(installed) && archive.versionName == release.versionName) { "安装包版本无效或不是更新版本" }
-        require(compatible(release)) { "此安装包不支持当前电视系统或架构" }
-        val actualAbis = java.util.zip.ZipFile(file).use { zip -> zip.entries().asSequence().map { it.name }
-            .filter { it.startsWith("lib/") && it.endsWith(".so") }.map { it.split('/')[1] }.toSet() }
-        require((if (actualAbis.isEmpty()) setOf("universal") else actualAbis) == release.abis.toSet() &&
-            (actualAbis.isEmpty() || actualAbis.any { it in Build.SUPPORTED_ABIS })) { "安装包处理器架构与发布清单不一致" }
-        if (Build.VERSION.SDK_INT >= 24) require(archive.applicationInfo?.minSdkVersion == release.minSdk) { "安装包最低系统信息不一致" }
-        val candidate = if (Build.VERSION.SDK_INT >= 28) archive.signingInfo?.apkContentsSigners else archive.signatures
-        val current = if (Build.VERSION.SDK_INT >= 28) installed.signingInfo?.apkContentsSigners else installed.signatures
-        fun fingerprints(signatures: Array<android.content.pm.Signature>?): Set<String> = signatures.orEmpty().map {
-            MessageDigest.getInstance("SHA-256").digest(it.toByteArray()).joinToString("") { byte -> "%02x".format(byte) }
-        }.toSet()
-        val certificates = fingerprints(candidate)
-        require(certificates == setOf(release.certificateSha256) && certificates == fingerprints(current)) { "签名与当前应用不一致，拒绝安装" }
-    }
-    /** Returns false while the system installation permission screen is open. */
-    suspend fun install(file: File, release: TvRelease, generation: Long): Boolean {
-        val address = client.base
-        fun current() = client.connectionGeneration == generation && client.base == address
-        withContext(Dispatchers.IO) {
-            try {
-                verifyUpdateFile(file, release, ::current)
-                validate(file, release)
-            } catch (error: Exception) {
-                file.delete()
-                throw error
+    private fun validateApk(file: File, update: ShipHubUpdate) {
+        val packageManager = context.packageManager
+        val flags = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
+        val archive = packageManager.getPackageArchiveInfo(file.absolutePath, flags) ?: error("安装包格式无效")
+        val installed = packageManager.getPackageInfo(context.packageName, flags)
+        require(archive.packageName == context.packageName) { "安装包不是 SingVerse TV" }
+        require(versionCode(archive) > versionCode(installed) && archive.versionName == update.latestVersion.removePrefix("v")) {
+            "安装包版本与发布信息不一致或不是新版"
+        }
+        val signatures = signers(archive)
+        require(signatures.isNotEmpty() && signatures == signers(installed)) { "安装包签名与当前应用不一致" }
+        if (Build.VERSION.SDK_INT >= 24) {
+            require((archive.applicationInfo?.minSdkVersion ?: Int.MAX_VALUE) <= Build.VERSION.SDK_INT) {
+                "安装包不支持当前电视系统"
             }
         }
-        check(current()) { "NAS 连接已更换，请重新检查更新" }
-        require(file.isFile) { "安装包已失效，请重新下载" }
-        if (!canInstall()) {
-            context.startActivity(Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}")))
-            return false
+        val abis = ZipFile(file).use { zip ->
+            zip.entries().asSequence().map { it.name }
+                .filter { it.startsWith("lib/") && it.endsWith(".so") }
+                .map { it.substringAfter('/').substringBefore('/') }.toSet()
         }
-        val uri = FileProvider.getUriForFile(context, context.packageName + ".updates", file)
-        context.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
-        return true
+        require(abis.isEmpty() || Build.SUPPORTED_ABIS.any { it in abis }) { "安装包不支持当前电视处理器架构" }
     }
+
+    @Suppress("DEPRECATION")
+    private fun versionCode(info: PackageInfo): Long =
+        if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else info.versionCode.toLong()
+
+    @Suppress("DEPRECATION")
+    private fun signers(info: PackageInfo): Set<Signature> =
+        (if (Build.VERSION.SDK_INT >= 28) info.signingInfo?.apkContentsSigners else info.signatures).orEmpty().toSet()
+
+    private companion object {
+        // Keep ShipHub requests independent of each NAS and its device credentials.
+        val checkClient = OkHttpClient.Builder().followRedirects(false)
+            .connectTimeout(5, TimeUnit.SECONDS).callTimeout(12, TimeUnit.SECONDS).build()
+        val downloadClient = checkClient.newBuilder().followRedirects(true).followSslRedirects(false)
+            .readTimeout(20, TimeUnit.SECONDS).callTimeout(5, TimeUnit.MINUTES).build()
+    }
+}
+
+/** Read and close the response on OkHttp's worker and cancel the socket with the caller. */
+@OptIn(ExperimentalCoroutinesApi::class)
+private suspend fun <T> Call.readResponse(
+    onUndelivered: (T) -> Unit = {},
+    read: (Response, () -> Boolean) -> T,
+): T = suspendCancellableCoroutine { continuation ->
+    continuation.invokeOnCancellation { cancel() }
+    enqueue(object : Callback {
+        override fun onFailure(call: Call, e: IOException) = continuation.resumeWithException(e)
+
+        override fun onResponse(call: Call, response: Response) {
+            val value = try {
+                response.use {
+                    if (!continuation.isActive) return
+                    read(it) { continuation.isActive }
+                }
+            } catch (error: Exception) {
+                continuation.resumeWithException(error)
+                return
+            }
+            continuation.resume(value) { onUndelivered(value) }
+        }
+    })
 }

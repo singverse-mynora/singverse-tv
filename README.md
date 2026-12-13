@@ -142,11 +142,13 @@ GitHub Actions Secrets 使用 `SINGVERSE_TV_KEYSTORE_BASE64`（正式 JKS 文件
 
 `release.json` 使用 schemaVersion=2，公共字段包含 platform、versionCode/versionName、packageName、minSdk、certificateSha256 和 notes；variants 每项包含 abi、fileName、size、sha256。Android `aapt`、`apksigner` 核验全部四个 APK 的真实信息，每个包只包含对应的一个 ABI，包体最大256 MiB；漏包、重复架构、版本或签名不一致均拒绝。四个架构共用标签派生的 versionCode。历史 schemaVersion=1 清单继续用于上一正式版证书检查及已锁定的 Go 镜像组装。根 Makefile 是本仓库入口，构建不隐式读取相邻仓库源码。
 
-检查更新通过 `X-SingVerse-ABI` 向 NAS 报告设备首选架构，下载时使用清单确定的同一架构。NAS 下载页可选择四种架构，需要同步部署新版 Go 和前端；新客户端仍支持旧 NAS 的通用包。没有架构请求头的旧客户端默认获取 ARMv7，不支持该默认包时需先从下载页安装匹配架构的新版本。
+客户端启动时通过 ShipHub 的 `singverse-tv` 应用检查一次 `stable` 渠道，也可在「设置 → 应用更新」查看当前版本并手动检查。默认地址为 `https://shiphub.zabox.top`。联调时运行 `./gradlew -PshiphubBaseUrl=http://10.0.2.2:8080 assembleDebug` 可在构建时改用模拟器可访问的本地服务。
 
-连接或恢复 NAS 成功后异步检查 `GET /api/v1/client-releases/tv`，前台每24小时复查；「设置 → 应用更新」可随时手动检查。仅当镜像中的 `versionCode` 更高且系统/架构兼容时提示。播放、准备、缓冲或暂停期间自动提示延后，停止或结束后再展示；可选择稍后或跳过此版本。跳过记录按 NAS origin 和版本保存，新版本仍会提示，手动检查可再次找到已跳过版本。检查失败仅在更新页显示，不影响点歌播放。
+检查请求携带当前 `versionName`。客户端按系统 ABI 优先级选择分发架构，`arm64-v8a` 对应 `arm64`，`armeabi-v7a` 对应 `x86`，`x86_64` 对应 `x64`，没有匹配项时使用 `universal`。在 ShipHub 发布时，将 ARMv7 安装包放在 `x86` 分发档位。
 
-确认更新后从当前 NAS 的 `/api/v1/client-releases/tv/apk` 下载，显示进度，可取消；切换 NAS 或失效连接立即取消并清理临时包。下载拒绝重定向，核对大小、SHA-256、包名、真实递增版本及与本机一致的签名证书。下载完成后选择「确认安装」，会在后台再次核验缓存包大小、SHA-256、包名、版本和签名，再交由 Android 安装确认。Android8+ 首次可按提示授权此应用安装；返回后重新核验缓存包再打开安装程序，拒绝权限时可重试。没有静默安装。Debug APK 与正式签名不同，首次正式安装不能覆盖 Debug 版本。
+检查失败仅在更新页显示。播放、准备、缓冲或暂停期间延后提示。弹窗显示新版本和更新说明，默认聚焦「立即更新」。ShipHub 标记 `force_update` 时，应用禁用返回关闭和「稍后再说」。
+
+下载在弹窗内显示进度，可跟随 HTTPS 重定向到对象存储。客户端核对安装包大小和 SHA-256，并在唤起系统安装器前再次验证缓存文件、包名、新版本、设备兼容性和签名。Android 8 及以上设备首次可按提示授权此应用安装，返回后重新校验并继续，由用户在系统页面确认。正式 APK 与 Debug APK 的签名不同，不能相互覆盖安装。
 
 管理平台使用的是构建 Docker 镜像时采集的正式 APK，NAS 运行中不拉 GitHub。发布新版 TV 后，需重新打包并更新管理平台镜像才能向现有用户提供该包。
 

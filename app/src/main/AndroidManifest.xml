@@ -10,7 +10,15 @@
         android:icon="@mipmap/tv_application_icon" android:roundIcon="@mipmap/ic_launcher" android:banner="@drawable/tv_banner"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules" android:supportsRtl="true" android:theme="@android:style/Theme.Material.NoActionBar">
-        <provider android:name="androidx.core.content.FileProvider" android:authorities="${applicationId}.updates" android:exported="false" android:grantUriPermissions="true"><meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/update_paths" /></provider>
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.updates"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/update_file_paths" />
+        </provider>
         <activity android:name=".MainActivity" android:icon="@mipmap/ic_launcher" android:exported="true"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>

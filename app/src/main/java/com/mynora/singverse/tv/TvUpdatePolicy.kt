@@ -1,73 +1,79 @@
 package com.mynora.singverse.tv
 
-import java.io.File
-import java.net.URI
-import java.security.MessageDigest
+import okhttp3.HttpUrl
+import org.json.JSONObject
+import java.io.IOException
 
-internal const val TV_RELEASE_PATH = "/api/v1/client-releases/tv"
-internal const val TV_APK_PATH = "$TV_RELEASE_PATH/apk"
-internal const val MAX_APK_SIZE = 268435456L
-internal const val UPDATE_CHECK_INTERVAL = 24 * 60 * 60 * 1000L
-internal val TV_RELEASE_ABIS = setOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64")
+internal const val MAX_APK_SIZE = 256L * 1024 * 1024
 
-internal fun preferredUpdateAbi(supported: List<String>): String? = supported.firstOrNull { it in TV_RELEASE_ABIS }
-
-internal data class TvRelease(
-    val versionCode: Long,
-    val versionName: String,
-    val packageName: String,
-    val minSdk: Int,
-    val abis: List<String>,
-    val size: Long,
+internal data class ShipHubAsset(
+    val fileName: String,
+    val sizeBytes: Long,
     val sha256: String,
-    val certificateSha256: String,
-    val notes: String,
-    val url: String,
+    val downloadUrl: String,
 ) {
     init {
-        require(versionCode > 0 && versionName.isNotBlank()) { "安装包版本信息无效" }
-        require(packageName == "com.mynora.singverse.tv") { "安装包不是 SingVerse TV" }
-        require(minSdk >= 21 && size in 1..MAX_APK_SIZE) { "安装包系统要求或大小无效" }
-        require(sha256.matches(Regex("[a-f0-9]{64}")) && certificateSha256.matches(Regex("[a-f0-9]{64}"))) { "安装包摘要或证书信息无效" }
-        require(url == TV_APK_PATH) { "安装包地址必须来自当前 NAS" }
+        require(sizeBytes in 1..MAX_APK_SIZE) { "安装包大小无效" }
+        require(sha256.matches(Regex("[0-9a-fA-F]{64}"))) { "安装包缺少有效的 SHA-256" }
     }
-    fun compatible(sdk: Int, supportedAbis: List<String>): Boolean =
-        sdk >= minSdk && (abis.isEmpty() || "universal" in abis || abis.any { it in supportedAbis })
 }
 
-internal fun updateOrigin(address: String): String {
-    val uri = URI(address)
-    require(uri.scheme in listOf("http", "https") && !uri.host.isNullOrBlank() && uri.userInfo == null && uri.query == null && uri.fragment == null && uri.path.orEmpty() in listOf("", "/"))
-    val host = uri.host.lowercase().let { if (':' in it && !it.startsWith("[")) "[$it]" else it }
-    val port = if (uri.port == -1 || uri.port == if (uri.scheme == "https") 443 else 80) "" else ":${uri.port}"
-    return "${uri.scheme}://$host$port"
+internal data class ShipHubUpdate(
+    val latestVersion: String,
+    val forceUpdate: Boolean,
+    val minSupportedVersion: String?,
+    val changelog: String,
+    val asset: ShipHubAsset,
+) {
+    val canDefer: Boolean get() = !forceUpdate
 }
-internal fun updatePreferenceKey(address: String): String = MessageDigest.getInstance("SHA-256")
-    .digest(updateOrigin(address).toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
-internal fun updateCheckDue(now: Long, lastCheck: Long): Boolean =
-    lastCheck == 0L || now < lastCheck || now - lastCheck >= UPDATE_CHECK_INTERVAL
-internal fun shouldOfferUpdate(version: Long, installed: Long, skipped: Long, manual: Boolean): Boolean =
-    version > installed && (manual || version != skipped)
+
+internal fun shipHubArch(supportedAbis: List<String>): String =
+    supportedAbis.firstNotNullOfOrNull {
+        when (it) {
+            "arm64-v8a" -> "arm64"
+            "armeabi-v7a" -> "x86"
+            "x86_64" -> "x64"
+            else -> null
+        }
+    } ?: "universal"
+
+internal fun shipHubCheckUrl(baseUrl: HttpUrl, supportedAbis: List<String>, version: String): HttpUrl =
+    baseUrl.newBuilder()
+        .addPathSegments("api/v1/apps/singverse-tv/updates/latest")
+        .addQueryParameter("platform", "android")
+        .addQueryParameter("arch", shipHubArch(supportedAbis))
+        .addQueryParameter("channel", "stable")
+        .addQueryParameter("current_version", version)
+        .build()
+
+internal fun parseShipHubUpdate(body: String): ShipHubUpdate? {
+    val envelope = JSONObject(body)
+    if (envelope.getInt("code") != 0) {
+        throw IOException("ShipHub 返回错误：${envelope.optString("message").take(120)}")
+    }
+    val data = envelope.getJSONObject("data")
+    if (!data.getBoolean("has_update")) return null
+    val asset = data.getJSONObject("asset")
+    return ShipHubUpdate(
+        latestVersion = data.requiredText("latest_version"),
+        forceUpdate = data.getBoolean("force_update"),
+        minSupportedVersion = data.optText("min_supported_version"),
+        changelog = data.optText("changelog").orEmpty(),
+        asset = ShipHubAsset(
+            fileName = asset.requiredText("file_name"),
+            sizeBytes = asset.getLong("size_bytes"),
+            sha256 = asset.requiredText("sha256"),
+            downloadUrl = asset.requiredText("download_url"),
+        ),
+    )
+}
+
+private fun JSONObject.optText(key: String): String? =
+    (opt(key) as? String)?.trim()?.takeIf { it.isNotEmpty() }
+
+private fun JSONObject.requiredText(key: String): String =
+    optText(key) ?: throw IOException("ShipHub 响应缺少 $key")
+
 internal fun deferUpdatePrompt(playerState: String): Boolean =
     playerState in setOf("PREPARING", "BUFFERING", "PLAYING", "PAUSED")
-
-/** Recheck cached bytes immediately before handing a package to Android. */
-internal fun verifyUpdateFile(file: File, release: TvRelease, isCurrent: () -> Boolean) {
-    check(isCurrent()) { "NAS 连接已更换，请重新下载" }
-    require(file.isFile && file.length() == release.size) { "安装包大小已改变，请重新下载" }
-    val digest = MessageDigest.getInstance("SHA-256")
-    var length = 0L
-    file.inputStream().use { input ->
-        val bytes = ByteArray(65536)
-        while (true) {
-            check(isCurrent()) { "NAS 连接已更换，请重新下载" }
-            val count = input.read(bytes)
-            if (count < 0) break
-            length += count
-            require(length <= release.size) { "安装包大小已改变，请重新下载" }
-            digest.update(bytes, 0, count)
-        }
-    }
-    require(length == release.size && digest.digest().joinToString("") { "%02x".format(it) } == release.sha256) { "安装包摘要已改变，请重新下载" }
-    check(isCurrent()) { "NAS 连接已更换，请重新下载" }
-}

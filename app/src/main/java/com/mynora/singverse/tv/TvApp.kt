@@ -44,149 +44,6 @@ import java.util.UUID
 class TvApp(context: android.content.Context, pairingLifetimeMillis: Long = 300_000) {
     val client = TvClient(context)
     val discovery = NasDiscovery(context)
-    private val updater = TvUpdater(context, client)
-    private val updatePreferences = context.getSharedPreferences("client-updates", android.content.Context.MODE_PRIVATE)
-    var updateStatus by mutableStateOf("连接 NAS 后自动检查更新")
-        private set
-    internal var updateRelease by mutableStateOf<TvRelease?>(null)
-        private set
-    var updateChecking by mutableStateOf(false)
-        private set
-    var updateDownloading by mutableStateOf(false)
-        private set
-    var updateDownloaded by mutableLongStateOf(0)
-        private set
-    var updatePanelRequested by mutableIntStateOf(0)
-        private set
-    var updateFile by mutableStateOf<java.io.File?>(null)
-        private set
-    private var updatePromptPending by mutableStateOf(false)
-    private var updateJob: Job? = null
-    private var updateGeneration = 0L
-    private var updateFileConnection = -1L
-    private var awaitingInstallPermission = false
-    internal val updateAvailable: Boolean get() = updateRelease?.let { it.versionCode > updater.installedVersion && updater.compatible(it) } == true
-    internal val showUpdatePrompt: Boolean get() = updatePromptPending && connected && foreground && !deferUpdatePrompt(playerState) && !updateDownloading
-
-    fun checkUpdate(manual: Boolean = true, connection: Boolean = false) {
-        if (!connected || updateDownloading || updateJob?.isActive == true) return
-        val address = client.base
-        val preferenceKey = updatePreferenceKey(address)
-        val now = System.currentTimeMillis()
-        if (!manual && !connection && !updateCheckDue(now, updatePreferences.getLong("checked:$preferenceKey", 0))) return
-        val connectionGeneration = client.connectionGeneration
-        val generation = ++updateGeneration
-        updateChecking = true
-        updateStatus = "正在检查 NAS 镜像中的 TV 安装包…"
-        updatePreferences.edit().putLong("checked:$preferenceKey", now).apply()
-        updateJob = scope.launch {
-            try {
-                val release = updater.release(json(TV_RELEASE_PATH))
-                if (generation != updateGeneration || connectionGeneration != client.connectionGeneration) return@launch
-                if (release != updateRelease) { updateFile?.delete(); updateFile = null; awaitingInstallPermission = false }
-                updateRelease = release
-                updatePromptPending = false
-                updateStatus = when {
-                    release == null -> "当前 NAS 镜像尚未提供 TV 安装包"
-                    release.versionCode <= updater.installedVersion -> "当前已是最新版本（${BuildConfig.VERSION_NAME}）"
-                    !updater.compatible(release) -> "新版 ${release.versionName} 不支持当前电视系统或架构"
-                    else -> "发现新版本 ${release.versionName} · ${release.size / 1048576} MB"
-                }
-                if (release != null && updater.compatible(release)) {
-                    updatePromptPending = shouldOfferUpdate(release.versionCode, updater.installedVersion,
-                        if (updatePreferences.getStringSet("skipped:$preferenceKey", emptySet()).orEmpty().contains(release.versionCode.toString())) release.versionCode else -1, manual)
-                }
-            } catch (e: Exception) {
-                if (e is CancellationException) throw e
-                if (generation == updateGeneration && connectionGeneration == client.connectionGeneration) updateStatus = "检查更新失败，可稍后重试：${e.message ?: "连接失败"}"
-            } finally {
-                if (generation == updateGeneration) { updateChecking = false; updateJob = null }
-            }
-        }
-    }
-    fun dismissUpdate() { updatePromptPending = false }
-    fun skipUpdate() {
-        updateRelease?.let { release ->
-            val key = "skipped:${updatePreferenceKey(client.base)}"
-            val skipped = updatePreferences.getStringSet(key, emptySet()).orEmpty() + release.versionCode.toString()
-            updatePreferences.edit().putStringSet(key, skipped).apply()
-        }
-        updatePromptPending = false
-        updateStatus = "已跳过此版本；仍可在这里手动更新"
-    }
-    fun downloadUpdate() {
-        val release = updateRelease ?: return
-        if (!updateAvailable || updateDownloading) return
-        updateJob?.cancel()
-        val generation = ++updateGeneration
-        val connectionGeneration = client.connectionGeneration
-        updatePromptPending = false; updateChecking = false; updateDownloading = true; updateDownloaded = 0
-        updateFile?.delete(); updateFile = null; awaitingInstallPermission = false
-        page = "设置"; updatePanelRequested++
-        updateStatus = "正在下载 ${release.versionName}…"
-        updateJob = scope.launch {
-            try {
-                val file = updater.download(release, connectionGeneration) { downloaded ->
-                    scope.launch { if (generation == updateGeneration && connectionGeneration == client.connectionGeneration) updateDownloaded = downloaded }
-                }
-                if (generation != updateGeneration || connectionGeneration != client.connectionGeneration) { file.delete(); return@launch }
-                updateFile = file; updateFileConnection = connectionGeneration
-                updateStatus = "安装包已验证，选择「确认安装」继续"
-            } catch (e: Exception) {
-                if (e is CancellationException) throw e
-                if (generation == updateGeneration && connectionGeneration == client.connectionGeneration) updateStatus = "下载失败，可重试：${e.message ?: "连接失败"}"
-            } finally {
-                if (generation == updateGeneration) { updateDownloading = false; updateJob = null }
-            }
-        }
-    }
-    fun cancelUpdateDownload() {
-        updateGeneration++; updateJob?.cancel(); updateJob = null
-        updateDownloading = false; updateChecking = false; updateDownloaded = 0
-        updateStatus = "已取消下载，可重新下载"
-    }
-    fun installUpdate() {
-        if (updateJob?.isActive == true) return
-        val file = updateFile ?: return
-        val release = updateRelease ?: return
-        val connectionGeneration = client.connectionGeneration
-        if (updateFileConnection != connectionGeneration) {
-            resetUpdates(); updateStatus = "NAS 连接已更换，请重新检查更新"; return
-        }
-        val generation = ++updateGeneration
-        updateStatus = "正在重新核对安装包…"
-        updateJob = scope.launch {
-            try {
-                val installed = updater.install(file, release, connectionGeneration)
-                if (generation != updateGeneration || connectionGeneration != client.connectionGeneration) return@launch
-                awaitingInstallPermission = !installed
-                updateStatus = if (awaitingInstallPermission) "请在系统页面允许安装，返回后将继续安装" else "请在 Android 系统页面确认安装"
-            } catch (e: Exception) {
-                if (e is CancellationException) throw e
-                if (generation == updateGeneration && connectionGeneration == client.connectionGeneration) {
-                    if (!file.isFile) updateFile = null
-                    updateStatus = "无法打开安装程序：${e.message ?: "请重试"}"
-                }
-            } finally {
-                if (generation == updateGeneration) updateJob = null
-            }
-        }
-    }
-    fun resumeInstallation() = resumeUpdateInstallation()
-    private fun resumeUpdateInstallation() {
-        if (!awaitingInstallPermission) return
-        awaitingInstallPermission = false
-        if (updateFileConnection != client.connectionGeneration) return
-        if (updater.canInstall()) installUpdate()
-        else updateStatus = "尚未允许安装；可选择「确认安装」重新授权"
-    }
-    private fun resetUpdates() {
-        updateGeneration++; updateJob?.cancel(); updateJob = null
-        updateFile?.delete(); updateFile = null; updateRelease = null
-        updateChecking = false; updateDownloading = false; updateDownloaded = 0
-        updatePromptPending = false; awaitingInstallPermission = false; updateFileConnection = -1
-        updateStatus = "连接 NAS 后自动检查更新"
-    }
     private var transcodeId = ""
     private var transcodeConnection: Pair<String, String>? = null
     private var timelineOffset = 0L
@@ -334,6 +191,7 @@ class TvApp(context: android.content.Context, pairingLifetimeMillis: Long = 300_
     var lastSync by mutableLongStateOf(0)
     private var failureCount = 0
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    internal val updates = TvUpdateSession(context, scope)
     var page by mutableStateOf("首页")
     var connected by mutableStateOf(false)
     internal var restoringConnection by mutableStateOf(client.hasSavedCredentials)
@@ -379,7 +237,7 @@ class TvApp(context: android.content.Context, pairingLifetimeMillis: Long = 300_
     var address by mutableStateOf(client.base)
     var query by mutableStateOf("")
     internal val login: TvLogin = TvLogin(context, discovery, pairingLifetimeMillis) { base, credential ->
-        stopLocal(); loadedAttempt = ""; resetUpdates(); sharedFavorites.reset(); resetHomeActivity(); client.save(base, credential); sharedFavorites.reset(); resetHomeActivity(); address = base
+        stopLocal(); loadedAttempt = ""; sharedFavorites.reset(); resetHomeActivity(); client.save(base, credential); sharedFavorites.reset(); resetHomeActivity(); address = base
         try { establishConnection() } catch (failure: Exception) {
             if (!connected && client.token == credential) { client.clear(); resetHomeActivity() }
             throw failure
@@ -491,6 +349,7 @@ class TvApp(context: android.content.Context, pairingLifetimeMillis: Long = 300_
     val playbackOptions by playbackOptionsDelegate
 
     init {
+        updates.check()
         if (restoringConnection) scope.launch { restoreConnection() }
         scope.launch { while (isActive) { delay(30000); if (connected && foreground && !sharedFavorites.loading) sharedFavorites.load() } }
         scope.launch { while (isActive) {
@@ -500,7 +359,6 @@ class TvApp(context: android.content.Context, pairingLifetimeMillis: Long = 300_
             catch (_: CancellationException) { currentCoroutineContext().ensureActive() }
         } }
         scope.launch { while (isActive) { delay(1000); refreshSessionMetadata() } }
-        scope.launch { while (isActive) { delay(60000); if (connected && online && foreground) checkUpdate(manual = false) } }
         scope.launch { while (isActive) { delay(10000); val id=transcodeId;if(connected && id.isNotBlank()) runCatching { json("/api/v1/tv/transcoding/$id") } } }
         scope.launch { while (isActive) {
             delay(200)
@@ -809,7 +667,6 @@ class TvApp(context: android.content.Context, pairingLifetimeMillis: Long = 300_
         connected = true; online = true; failureCount = 0; error = ""
         refreshFavorites()
         refreshHomeActivity()
-        checkUpdate(manual = false, connection = true)
         ensureInvitation()
         run { loadSongs(); loadTags() }
     }
@@ -837,9 +694,7 @@ class TvApp(context: android.content.Context, pairingLifetimeMillis: Long = 300_
             if (sid != snapshot.optString("id")) return
             lastSnapshotSuccess = maxOf(lastSnapshotSuccess, sequence)
             if (error.startsWith("与 NAS 同步失败")) error = ""
-            val restored = !online
             online = true
-            if (restored && foreground) checkUpdate(manual = false, connection = true)
             failureCount = 0
             lastSync = SystemClock.elapsedRealtime()
             if (foreground) { executeCommands(); ensureInvitation() }
@@ -849,7 +704,7 @@ class TvApp(context: android.content.Context, pairingLifetimeMillis: Long = 300_
             if (sequence < lastSnapshotSuccess) return
             online = false; reactionCursor.reset(); partyReactions = emptyList(); participantsKnown = false; failureCount++
             if (e is TvHttpException && e.status == 401) {
-                pauseLocal(); resetUpdates(); client.clear(); sharedFavorites.reset(); resetHomeActivity()
+                pauseLocal(); client.clear(); sharedFavorites.reset(); resetHomeActivity()
                 connected = false; clearPartyConnection(); login.open(LoginPage.METHODS); error = ""
             } else error = "与 NAS 同步失败；本地仍可暂停或停止。${e.message}"
         }
@@ -1388,7 +1243,6 @@ class TvApp(context: android.content.Context, pairingLifetimeMillis: Long = 300_
         foreground = true
         refreshFavorites()
         if (playbackOptionsDelegate.isInitialized()) playbackOptions.refreshRoutes()
-        resumeUpdateInstallation()
         if (connected) {
             when (page) {
                 "首页" -> refreshHomeActivity()
@@ -1396,7 +1250,6 @@ class TvApp(context: android.content.Context, pairingLifetimeMillis: Long = 300_
                 "热门歌曲" -> refreshHomePopular()
             }
             reconnect()
-            checkUpdate(manual = false)
         }
     }
     fun background() { playbackLifecycleGeneration++; reactionCursor.reset(); partyReactions = emptyList(); foreground = false; login.pausePairing(); pauseLocal() }
@@ -1446,14 +1299,14 @@ class TvApp(context: android.content.Context, pairingLifetimeMillis: Long = 300_
         participantsKnown = false
         lastParticipantsRefresh = 0
     }
-    fun disconnect() { resetHomeActivity(); sharedFavorites.reset(); currentSongGeneration++; currentSong=null; playbackMedia=JSONObject(); observedVideo=false; observedAudio=false; selectedAudioFormat=null; embeddedCues=emptyList(); login.open(LoginPage.METHODS);playlistGeneration++;playlistDetail=null;playlists=emptyList();playlistPage=0;playlistQuery="";playlistTotal=0;lastPlaylistId=""; stopLocal();loadedAttempt="";pendingOperation=null;resetUpdates();online=false; client.clear(); sharedFavorites.reset(); resetHomeActivity(); connected = false; login.cancel(); snapshot = JSONObject(); clearPartyConnection(); artistDetail=null;artistDetailGeneration++;lastArtistId=""; selected = null; homeSongs = emptyList(); homePlaylists = emptyList(); songs = emptyList(); artists = emptyList(); tags = emptyList(); participants = emptyList(); homeTotal = 0; artistTotal = 0; total = 0; query = ""; artistQuery = ""; number = 0; artistPage = 0; artistId = ""; selectedTags = emptySet(); unclassified = false; requestGeneration++; artistGeneration++; detailGeneration++ }
+    fun disconnect() { resetHomeActivity(); sharedFavorites.reset(); currentSongGeneration++; currentSong=null; playbackMedia=JSONObject(); observedVideo=false; observedAudio=false; selectedAudioFormat=null; embeddedCues=emptyList(); login.open(LoginPage.METHODS);playlistGeneration++;playlistDetail=null;playlists=emptyList();playlistPage=0;playlistQuery="";playlistTotal=0;lastPlaylistId=""; stopLocal();loadedAttempt="";pendingOperation=null;online=false; client.clear(); sharedFavorites.reset(); resetHomeActivity(); connected = false; login.cancel(); snapshot = JSONObject(); clearPartyConnection(); artistDetail=null;artistDetailGeneration++;lastArtistId=""; selected = null; homeSongs = emptyList(); homePlaylists = emptyList(); songs = emptyList(); artists = emptyList(); tags = emptyList(); participants = emptyList(); homeTotal = 0; artistTotal = 0; total = 0; query = ""; artistQuery = ""; number = 0; artistPage = 0; artistId = ""; selectedTags = emptySet(); unclassified = false; requestGeneration++; artistGeneration++; detailGeneration++ }
     fun newSession() = run {
         acceptSnapshot(json("/api/v1/tv/sessions", "POST"), replaceSession = true)
         acceptSnapshot(requestPartyCapabilities(snapshot.getString("id")))
         ensureInvitation()
     }
     fun close() {
-        resetUpdates()
+        updates.close()
         releasePlaybackHistory()
         login.close()
         resourceGeneration++

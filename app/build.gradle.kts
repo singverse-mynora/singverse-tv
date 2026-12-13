@@ -1,3 +1,4 @@
+import java.net.URI
 
 plugins {
     id("com.android.application")
@@ -12,6 +13,14 @@ val productVersionCode = (versionParts[0] * 1_000_000 + versionParts[1] * 1_000 
 check(productVersionCode in 1..2_100_000_000L) { "SINGVERSE_VERSION produces an invalid Android versionCode" }
 val releaseAbis = listOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64")
 val releaseRequested = gradle.startParameter.taskNames.any { it.contains("release", ignoreCase = true) }
+val shipHubBaseUrl = providers.gradleProperty("shiphubBaseUrl").orElse("https://shiphub.zabox.top").get().trim()
+val shipHubUri = requireNotNull(runCatching { URI(shipHubBaseUrl) }.getOrNull()) {
+    "shiphubBaseUrl must be a valid HTTP(S) base URL"
+}
+check(shipHubUri.scheme in listOf("http", "https") && shipHubUri.host != null &&
+    shipHubUri.userInfo == null && shipHubUri.query == null && shipHubUri.fragment == null &&
+    (shipHubUri.port == -1 || shipHubUri.port in 1..65535)
+) { "shiphubBaseUrl must be a valid HTTP(S) base URL" }
 
 android {
     lint {
@@ -27,6 +36,7 @@ android {
         vectorDrawables.generatedDensities()
         versionCode = productVersionCode.toInt()
         versionName = productVersion
+        buildConfigField("String", "SHIPHUB_BASE_URL", "\"${shipHubUri.toASCIIString()}\"")
     }
     splits.abi {
         isEnable = releaseRequested
@@ -58,6 +68,7 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer-hls:1.5.1")
     implementation("androidx.media3:media3-ui:1.5.1")
     implementation("androidx.media3:media3-datasource-okhttp:1.5.1")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.google.zxing:core:3.5.3")
     implementation(platform("androidx.compose:compose-bom:2025.04.01"))
     implementation("androidx.activity:activity-compose:1.10.1")
@@ -65,6 +76,9 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     implementation("androidx.tv:tv-material:1.0.0")
     implementation("dev.chrisbanes.haze:haze:1.6.10")
+    testImplementation("junit:junit:4.13.2")
+    // Supply a real JSONObject implementation for Android's local JVM tests.
+    testImplementation("org.json:json:20180813")
 }
 
 // Production packages always use the durable release key from the release environment.
